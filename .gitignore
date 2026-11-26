@@ -1,0 +1,6 @@
+node_modules
+/hireloop-server-part6-token-verify-main/
+.env
+.env.*
+!.env.example
+.vercel
