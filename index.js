@@ -5,10 +5,11 @@ import { MongoClient, ObjectId } from "mongodb";
 import Stripe from "stripe";
 import { canTransition, isPaymentEligible } from "./domain/workflow.js";
 import { buildServiceFilter, serviceSort } from "./domain/service-search.js";
-import {
-  validateServiceDraft,
-  validateServiceUpdate,
-} from "./domain/service-validation.js";
+import { validateServiceDraft } from "./domain/service-validation.js";
+import { prepareServiceUpdate } from "./domain/service-update.js";
+import { validateBookingRequest } from "./domain/booking-validation.js";
+import { validateProfileUpdate } from "./domain/profile-validation.js";
+import { createRecordPayment } from "./domain/payment-record.js";
 import {
   verifyToken,
   verifyCustomer,
@@ -24,7 +25,59 @@ const stripe = process.env.STRIPE_SECRET_KEY
 const origins = (process.env.CLIENT_URL || "http://localhost:3000")
   .split(",")
   .map((x) => x.trim());
-app.use(cors({ origin: origins, credentials: true }));
+app.use(
+  cors({
+    origin(origin, callback) {
+      if (!origin || origins.includes(origin)) return callback(null, true);
+      return callback(new Error("Origin is not allowed by CORS"));
+    },
+    credentials: true,
+    allowedHeaders: ["Content-Type", "Authorization"],
+    methods: ["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
+    optionsSuccessStatus: 204,
+  }),
+);
+const mongo = new MongoClient(
+  process.env.MONGODB_URI || "mongodb://127.0.0.1:27017",
+);
+let databasePromise;
+let users;
+let services;
+let bookings;
+let payments;
+let recordPayment;
+
+function ensureDatabase() {
+  if (!databasePromise) {
+    databasePromise = (async () => {
+      await mongo.connect();
+      const db = mongo.db(process.env.MONGODB_DB || "fixmate");
+      // BetterAuth owns its user/session collections. FixMate adds only services,
+      // bookings, and payments.
+      users = db.collection("user");
+      services = db.collection("services");
+      bookings = db.collection("bookings");
+      payments = db.collection("payments");
+      recordPayment = createRecordPayment({
+        bookings,
+        payments,
+        toBookingId: idFilter,
+      });
+      await Promise.all([
+        services.createIndex({ approvalStatus: 1, isAvailable: 1, category: 1 }),
+        services.createIndex({ technicianEmail: 1 }),
+        bookings.createIndex({ customerEmail: 1, serviceId: 1, status: 1 }),
+        bookings.createIndex({ technicianEmail: 1, status: 1 }),
+        payments.createIndex({ stripeSessionId: 1 }, { unique: true, sparse: true }),
+        payments.createIndex({ bookingId: 1 }, { unique: true, sparse: true }),
+      ]);
+    })().catch((error) => {
+      databasePromise = undefined;
+      throw error;
+    });
+  }
+  return databasePromise;
+}
 // Stripe needs the raw body to validate webhook signatures.
 app.post(
   "/api/payments/webhook",
@@ -43,6 +96,7 @@ app.post(
       return res.status(400).send(`Webhook Error: ${error.message}`);
     }
     try {
+      await ensureDatabase();
       if (event.type === "checkout.session.completed")
         await recordPayment(event.data.object);
       res.json({ received: true });
@@ -53,31 +107,21 @@ app.post(
   },
 );
 app.use(express.json({ limit: "10mb" }));
-
-const client = new MongoClient(
-  process.env.MONGODB_URI || "mongodb://127.0.0.1:27017",
-);
-await client.connect();
-const db = client.db(process.env.MONGODB_DB || "fixmate");
-// BetterAuth owns its user/session collections. FixMate adds only services, bookings, and payments.
-const users = db.collection("user");
-const services = db.collection("services");
-const bookings = db.collection("bookings");
-const payments = db.collection("payments");
-await Promise.all([
-  services.createIndex({ approvalStatus: 1, isAvailable: 1, category: 1 }),
-  services.createIndex({ technicianEmail: 1 }),
-  bookings.createIndex({ customerEmail: 1, serviceId: 1, status: 1 }),
-  bookings.createIndex({ technicianEmail: 1, status: 1 }),
-  payments.createIndex({ stripeSessionId: 1 }, { unique: true, sparse: true }),
-  payments.createIndex({ bookingId: 1 }, { unique: true, sparse: true }),
-]);
-
 const idFilter = (id) => (ObjectId.isValid(id) ? new ObjectId(id) : null);
 const safeError = (res, error) => {
   console.error(error);
   res.status(500).json({ message: "Something went wrong" });
 };
+
+app.use(async (req, res, next) => {
+  if (req.path === "/" || req.path === "/api/health") return next();
+  try {
+    await ensureDatabase();
+    next();
+  } catch (error) {
+    safeError(res, error);
+  }
+});
 
 app.get("/", (_req, res) => res.json({ name: "FixMate API", status: "ok" }));
 app.get("/api/health", (_req, res) => res.json({ status: "ok" }));
@@ -150,14 +194,18 @@ app.get("/api/services/:id", async (req, res) => {
     safeError(res, error);
   }
 });
-app.post("/api/upload", verifyToken, verifyTechnician, async (req, res) => {
+app.post("/api/upload", verifyToken, async (req, res) => {
   try {
     if (!process.env.IMGBB_API_KEY)
       return res
         .status(503)
         .json({ message: "Image upload is not configured" });
     const { image } = req.body || {};
-    if (typeof image !== "string" || image.length > 7_000_000)
+    if (
+      typeof image !== "string" ||
+      image.length > 7_000_000 ||
+      !/^data:image\/(jpeg|png|webp);base64,/i.test(image)
+    )
       return res.status(400).json({ message: "Choose an image under 5 MB" });
     const form = new URLSearchParams({
       image: image.replace(/^data:image\/[^;]+;base64,/, ""),
@@ -236,14 +284,18 @@ app.patch(
       const fields = Object.fromEntries(
         Object.entries(req.body).filter(([key]) => allowed.includes(key)),
       );
-      const validationError = validateServiceUpdate(fields);
-      if (validationError)
-        return res.status(400).json({ message: validationError });
+      const current = await services.findOne({
+        _id: id,
+        technicianEmail: req.user.email,
+      });
+      if (!current) return res.status(404).json({ message: "Not found" });
+      const prepared = prepareServiceUpdate(fields);
+      if (prepared.error)
+        return res.status(400).json({ message: prepared.error });
+      const update = prepareServiceUpdate(fields, new Date(), current).update;
       const result = await services.updateOne(
         { _id: id, technicianEmail: req.user.email },
-        {
-          $set: { ...fields, approvalStatus: "pending", updatedAt: new Date() },
-        },
+        { $set: update },
       );
       res
         .status(result.matchedCount ? 200 : 404)
@@ -296,21 +348,17 @@ app.post("/api/bookings", verifyToken, verifyCustomer, async (req, res) => {
       return res
         .status(403)
         .json({ message: "You cannot book your own service" });
-    const serviceDate = new Date(preferredDate);
-    if (
-      typeof customerPhone !== "string" ||
-      customerPhone.trim().length < 7 ||
-      typeof address !== "string" ||
-      address.trim().length < 8 ||
-      !Number.isFinite(serviceDate.getTime()) ||
-      serviceDate < new Date(new Date().setHours(0, 0, 0, 0)) ||
-      typeof problemDescription !== "string" ||
-      problemDescription.trim().length < 10 ||
-      problemDescription.length > 1500
-    )
+    const validationError = validateBookingRequest({
+      customerPhone,
+      address,
+      preferredDate,
+      problemDescription,
+    });
+    if (validationError)
       return res.status(400).json({
-        message: "Please complete all request details with valid values",
+        message: validationError,
       });
+    const serviceDate = new Date(preferredDate);
     const active = await bookings.findOne({
       serviceId: id.toString(),
       customerEmail: req.user.email,
@@ -449,42 +497,6 @@ app.patch(
   },
 );
 
-async function recordPayment(session) {
-  if (session.payment_status !== "paid" || !session.metadata?.bookingId) return;
-  const bookingId = idFilter(session.metadata.bookingId);
-  if (!bookingId) return;
-  const booking = await bookings.findOne({
-    _id: bookingId,
-    customerEmail: session.metadata.customerEmail,
-  });
-  if (!isPaymentEligible(booking, session.metadata.customerEmail)) return;
-  const payment = {
-    bookingId: booking._id.toString(),
-    serviceTitle: booking.serviceTitle,
-    customerName: booking.customerName,
-    customerEmail: booking.customerEmail,
-    technicianName: booking.technicianName,
-    technicianEmail: booking.technicianEmail,
-    amount: Number(session.amount_total) / 100,
-    currency: session.currency || "usd",
-    transactionId: String(session.payment_intent || ""),
-    stripeSessionId: session.id,
-    paymentStatus: "paid",
-    paidAt: new Date(),
-  };
-  try {
-    await payments.insertOne(payment);
-  } catch (error) {
-    if (error.code !== 11000) throw error;
-  }
-  await bookings.updateOne(
-    { _id: booking._id, paymentStatus: "unpaid" },
-    {
-      $set: { paymentStatus: "paid" },
-      $push: { statusHistory: { status: "paid", changedAt: new Date() } },
-    },
-  );
-}
 app.post(
   "/api/payments/create-checkout-session",
   verifyToken,
@@ -552,8 +564,17 @@ app.post(
         return res
           .status(403)
           .json({ message: "Payment could not be verified" });
-      await recordPayment(session);
-      res.json({ success: true });
+      const payment = await recordPayment(session);
+      if (!payment)
+        return res
+          .status(403)
+          .json({ message: "Payment could not be verified" });
+      res.json({
+        success: true,
+        amount: payment.amount,
+        transactionId: payment.transactionId,
+        serviceTitle: payment.serviceTitle,
+      });
     } catch (error) {
       safeError(res, error);
     }
@@ -574,11 +595,8 @@ app.get("/api/payments/my", verifyToken, verifyCustomer, async (req, res) => {
 
 app.patch("/api/users/profile", verifyToken, async (req, res) => {
   try {
-    const fields = Object.fromEntries(
-      ["name", "phone", "area", "bio", "image"]
-        .filter((key) => typeof req.body[key] === "string")
-        .map((key) => [key, req.body[key].trim()]),
-    );
+    const { fields, error } = validateProfileUpdate(req.body);
+    if (error) return res.status(400).json({ message: error });
     await users.updateOne({ email: req.user.email }, { $set: fields });
     res.json({ success: true });
   } catch (error) {
@@ -599,6 +617,7 @@ app.get("/api/admin/users", verifyToken, verifyAdmin, async (_req, res) => {
               role: 1,
               phone: 1,
               area: 1,
+              createdAt: 1,
             },
           },
         )
@@ -673,5 +692,6 @@ app.get("/api/admin/payments", verifyToken, verifyAdmin, async (_req, res) => {
   }
 });
 
-app.listen(port, () => console.log(`FixMate API listening on ${port}`));
+if (process.env.VERCEL !== "1")
+  app.listen(port, () => console.log(`FixMate API listening on ${port}`));
 export default app;
