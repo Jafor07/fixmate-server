@@ -24,7 +24,10 @@ async function ensureAccount(account, db) {
     );
   const response = await fetch(`${frontend}/api/auth/sign-up/email`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: {
+      "Content-Type": "application/json",
+      Origin: frontend,
+    },
     body: JSON.stringify({
       name: account.name,
       email,
