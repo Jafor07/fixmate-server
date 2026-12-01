@@ -1,5 +1,6 @@
 import "dotenv/config";
 import { MongoClient } from "mongodb";
+import { SERVICE_SEED_DATA } from "../domain/seed-data.js";
 
 const accounts = [
   { key: "SEED_ADMIN", name: "FixMate Admin", role: "admin" },
@@ -47,20 +48,6 @@ async function ensureAccount(account, db) {
   return email;
 }
 
-const serviceSeed = [
-  ["iPhone screen replacement", "Smartphone", 49, "2-3 hours", "Home Visit"],
-  ["Android battery replacement", "Smartphone", 29, "2 hours", "Shop Drop-off"],
-  ["Laptop deep clean and tune-up", "Laptop & PC", 35, "3 hours", "Shop Drop-off"],
-  ["Laptop screen replacement", "Laptop & PC", 75, "1 day", "Shop Drop-off"],
-  ["Split AC service and cleaning", "AC", 28, "2 hours", "Home Visit"],
-  ["AC gas refill and leak check", "AC", 42, "3 hours", "Home Visit"],
-  ["Refrigerator cooling repair", "Refrigerator", 39, "3 hours", "Home Visit"],
-  ["Fridge compressor diagnosis", "Refrigerator", 32, "2 hours", "Home Visit"],
-  ["Smart TV display diagnosis", "TV", 25, "2 hours", "Home Visit"],
-  ["Television wall mount and setup", "TV", 22, "2 hours", "Home Visit"],
-  ["Washing machine drain repair", "Washing Machine", 31, "2 hours", "Home Visit"],
-  ["Home electrical safety check", "Electrical", 24, "2 hours", "Home Visit"],
-];
 const examples = [
   { key: "requested", serviceIndex: 4, status: "requested", offset: 3 },
   { key: "accepted", serviceIndex: 1, status: "accepted", offset: 2 },
@@ -95,18 +82,16 @@ try {
 
   const technicians = [emails.SEED_TECH_ONE, emails.SEED_TECH_TWO];
   const names = ["Arif Rahman", "Nadia Islam"];
-  const photo =
-    "https://images.unsplash.com/photo-1621905251189-08b45d6a269e?auto=format&fit=crop&w=1000&q=80";
   const seeded = [];
-  for (let i = 0; i < serviceSeed.length; i++) {
-    const [title, category, basePrice, estimatedDuration, serviceMode] =
-      serviceSeed[i];
+  for (let i = 0; i < SERVICE_SEED_DATA.length; i++) {
+    const { title, category, basePrice, estimatedDuration, serviceMode, image } =
+      SERVICE_SEED_DATA[i];
     const technicianEmail = technicians[i % 2];
     const values = {
       title,
       category,
       description: `Careful ${category.toLowerCase()} repair from a local FixMate professional. The technician will inspect the issue, explain the work, and confirm the final amount before starting.`,
-      image: photo,
+      image,
       basePrice,
       estimatedDuration,
       serviceMode,
@@ -115,16 +100,23 @@ try {
       technicianEmail,
       approvalStatus: "approved",
       isAvailable: true,
-      createdAt: new Date(Date.now() - (serviceSeed.length - i) * 86_400_000),
+      createdAt: new Date(
+        Date.now() - (SERVICE_SEED_DATA.length - i) * 86_400_000,
+      ),
     };
+    const { image: serviceImage, ...insertOnlyValues } = values;
+    const filter = { title, technicianEmail };
     await db.collection("services").updateOne(
-      { title, technicianEmail },
-      { $setOnInsert: values },
+      filter,
+      { $setOnInsert: insertOnlyValues, $set: { image: serviceImage } },
       { upsert: true },
     );
-    seeded.push(
-      await db.collection("services").findOne({ title, technicianEmail }),
+    const savedService = await db.collection("services").findOne(filter);
+    await db.collection("bookings").updateMany(
+      { serviceId: savedService._id.toString() },
+      { $set: { serviceImage: savedService.image } },
     );
+    seeded.push(savedService);
   }
 
   const customerEmail = emails.SEED_CUSTOMER;
