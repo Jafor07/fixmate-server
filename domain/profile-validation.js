@@ -12,6 +12,10 @@ export function validateProfileUpdate(input = {}) {
     if (typeof input[key] !== "string")
       return { fields: {}, error: `Profile ${key} must be text` };
     const value = input[key].trim();
+    if (key !== "name" && value === "") {
+      fields[key] = "";
+      continue;
+    }
     if (value.length < min || value.length > max)
       return {
         fields: {},

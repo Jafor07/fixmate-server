@@ -26,3 +26,31 @@ test("profile photo accepts HTTPS URLs", () => {
     null,
   );
 });
+
+test("profile name can be saved when optional contact fields are blank", () => {
+  const result = validateProfileUpdate({
+    name: "Rahim Uddin",
+    phone: "",
+    area: "",
+    bio: "",
+  });
+  assert.equal(result.error, null);
+  assert.deepEqual(result.fields, {
+    name: "Rahim Uddin",
+    phone: "",
+    area: "",
+    bio: "",
+  });
+});
+
+test("profile optional fields can be cleared while non-empty values keep their limits", () => {
+  const result = validateProfileUpdate({ name: "Rahim Uddin", phone: "  " });
+  assert.equal(result.error, null);
+  assert.equal(result.fields.phone, "");
+  assert.ok(validateProfileUpdate({ name: "Rahim Uddin", phone: "123" }).error);
+});
+
+test("profile name remains required when supplied and photo URLs must use HTTPS", () => {
+  assert.ok(validateProfileUpdate({ name: " " }).error);
+  assert.ok(validateProfileUpdate({ image: "http://images.example.test/a.jpg" }).error);
+});
