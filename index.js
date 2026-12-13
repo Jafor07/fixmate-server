@@ -1,7 +1,7 @@
 import express from "express";
 import cors from "cors";
 import "dotenv/config";
-import { MongoClient, ObjectId } from "mongodb";
+import { ObjectId } from "mongodb";
 import Stripe from "stripe";
 import { canTransition, isPaymentEligible } from "./domain/workflow.js";
 import { buildServiceFilter, serviceSort } from "./domain/service-search.js";
@@ -16,6 +16,9 @@ import {
   verifyTechnician,
   verifyAdmin,
 } from "./middleware/auth.js";
+import { validateRbacConfig, getDb, getCollections } from "./db/connections.js";
+
+validateRbacConfig();
 
 const app = express();
 const port = process.env.PORT || 5000;
@@ -37,75 +40,7 @@ app.use(
     optionsSuccessStatus: 204,
   }),
 );
-const mongo = new MongoClient(
-  process.env.MONGODB_URI || "mongodb://127.0.0.1:27017",
-);
-let databasePromise;
-let users;
-let services;
-let bookings;
-let payments;
-let recordPayment;
 
-function ensureDatabase() {
-  if (!databasePromise) {
-    databasePromise = (async () => {
-      await mongo.connect();
-      const db = mongo.db(process.env.MONGODB_DB || "fixmate");
-      // BetterAuth owns its user/session collections. FixMate adds only services,
-      // bookings, and payments.
-      users = db.collection("user");
-      services = db.collection("services");
-      bookings = db.collection("bookings");
-      payments = db.collection("payments");
-      recordPayment = createRecordPayment({
-        bookings,
-        payments,
-        toBookingId: idFilter,
-      });
-      await Promise.all([
-        services.createIndex({ approvalStatus: 1, isAvailable: 1, category: 1 }),
-        services.createIndex({ technicianEmail: 1 }),
-        bookings.createIndex({ customerEmail: 1, serviceId: 1, status: 1 }),
-        bookings.createIndex({ technicianEmail: 1, status: 1 }),
-        payments.createIndex({ stripeSessionId: 1 }, { unique: true, sparse: true }),
-        payments.createIndex({ bookingId: 1 }, { unique: true, sparse: true }),
-      ]);
-    })().catch((error) => {
-      databasePromise = undefined;
-      throw error;
-    });
-  }
-  return databasePromise;
-}
-// Stripe needs the raw body to validate webhook signatures.
-app.post(
-  "/api/payments/webhook",
-  express.raw({ type: "application/json" }),
-  async (req, res) => {
-    if (!stripe || !process.env.STRIPE_WEBHOOK_SECRET)
-      return res.status(503).send("Stripe webhook is not configured");
-    let event;
-    try {
-      event = stripe.webhooks.constructEvent(
-        req.body,
-        req.headers["stripe-signature"],
-        process.env.STRIPE_WEBHOOK_SECRET,
-      );
-    } catch (error) {
-      return res.status(400).send(`Webhook Error: ${error.message}`);
-    }
-    try {
-      await ensureDatabase();
-      if (event.type === "checkout.session.completed")
-        await recordPayment(event.data.object);
-      res.json({ received: true });
-    } catch (error) {
-      console.error(error);
-      res.status(500).json({ message: "Could not record payment" });
-    }
-  },
-);
 app.use(express.json({ limit: "10mb" }));
 const idFilter = (id) => (ObjectId.isValid(id) ? new ObjectId(id) : null);
 const safeError = (res, error) => {
@@ -113,10 +48,86 @@ const safeError = (res, error) => {
   res.status(500).json({ message: "Something went wrong" });
 };
 
+// Map a verified API role to the database identity used for that request.
+function roleToIdentity(role) {
+  switch (role) {
+    case "customer":
+      return "customer";
+    case "technician":
+      return "technician";
+    case "admin":
+      return "admin";
+    default:
+      return null;
+  }
+}
+
+// Attach per-identity collections to `req.db` via a lazy getter. Public
+// routes run with no verified user (=> "public" identity); protected routes
+// run after verifyToken, so req.user is set by the time handlers read req.db.
+app.use((req, res, next) => {
+  let resolved;
+  Object.defineProperty(req, "db", {
+    get() {
+      if (!resolved) {
+        const identity = req.user
+          ? roleToIdentity(req.user.role)
+          : "public";
+        if (!identity) {
+          const error = new Error("Forbidden");
+          error.status = 403;
+          throw error;
+        }
+        resolved = getCollections(identity);
+      }
+      return resolved;
+    },
+  });
+  next();
+});
+
+let systemIndexesReady;
+async function ensureSystemIndexes() {
+  if (systemIndexesReady) return systemIndexesReady;
+  systemIndexesReady = (async () => {
+    const db = getDb("system");
+    await Promise.all([
+      db
+        .collection("services")
+        .createIndex({ approvalStatus: 1, isAvailable: 1, category: 1 }),
+      db.collection("services").createIndex({ technicianEmail: 1 }),
+      db
+        .collection("bookings")
+        .createIndex({ customerEmail: 1, serviceId: 1, status: 1 }),
+      db.collection("bookings").createIndex({ technicianEmail: 1, status: 1 }),
+      db
+        .collection("payments")
+        .createIndex({ stripeSessionId: 1 }, { unique: true, sparse: true }),
+      db
+        .collection("payments")
+        .createIndex({ bookingId: 1 }, { unique: true, sparse: true }),
+    ]);
+  })();
+  return systemIndexesReady;
+}
+
+let recordPayment;
+function getRecordPayment() {
+  if (!recordPayment) {
+    const db = getDb("system");
+    recordPayment = createRecordPayment({
+      bookings: db.collection("bookings"),
+      payments: db.collection("payments"),
+      toBookingId: idFilter,
+    });
+  }
+  return recordPayment;
+}
+
 app.use(async (req, res, next) => {
   if (req.path === "/" || req.path === "/api/health") return next();
   try {
-    await ensureDatabase();
+    await ensureSystemIndexes();
     next();
   } catch (error) {
     safeError(res, error);
@@ -141,13 +152,13 @@ app.get("/api/services", async (req, res) => {
       ? Math.min(24, Math.max(1, Math.floor(limitValue)))
       : 12;
     const [items, total] = await Promise.all([
-      services
+      req.db.services
         .find(query, { projection: { technicianEmail: 0 } })
         .sort(sortBy)
         .skip((page - 1) * limit)
         .limit(limit)
         .toArray(),
-      services.countDocuments(query),
+      req.db.services.countDocuments(query),
     ]);
     res.json({ items, total, page, pages: Math.ceil(total / limit) });
   } catch (error) {
@@ -161,7 +172,7 @@ app.get(
   async (req, res) => {
     try {
       res.json(
-        await services
+        await req.db.services
           .find({ technicianEmail: req.user.email })
           .sort({ createdAt: -1 })
           .toArray(),
@@ -175,7 +186,7 @@ app.get("/api/services/:id", async (req, res) => {
   try {
     const id = idFilter(req.params.id);
     if (!id) return res.status(404).json({ message: "Not found" });
-    const item = await services.findOne(
+    const item = await req.db.services.findOne(
       {
         _id: id,
         approvalStatus: "approved",
@@ -184,7 +195,7 @@ app.get("/api/services/:id", async (req, res) => {
       { projection: { technicianEmail: 0 } },
     );
     if (!item) return res.status(404).json({ message: "Not found" });
-    const technician = await users.findOne(
+    const technician = await req.db.users.findOne(
       { email: item.technicianEmail },
       { projection: { name: 1, image: 1, area: 1, bio: 1 } },
     );
@@ -256,7 +267,7 @@ app.post("/api/services", verifyToken, verifyTechnician, async (req, res) => {
       isAvailable: true,
       createdAt: new Date(),
     };
-    const result = await services.insertOne(item);
+    const result = await req.db.services.insertOne(item);
     res.status(201).json({ ...item, _id: result.insertedId });
   } catch (error) {
     safeError(res, error);
@@ -284,7 +295,7 @@ app.patch(
       const fields = Object.fromEntries(
         Object.entries(req.body).filter(([key]) => allowed.includes(key)),
       );
-      const current = await services.findOne({
+      const current = await req.db.services.findOne({
         _id: id,
         technicianEmail: req.user.email,
       });
@@ -293,7 +304,7 @@ app.patch(
       if (prepared.error)
         return res.status(400).json({ message: prepared.error });
       const update = prepareServiceUpdate(fields, new Date(), current).update;
-      const result = await services.updateOne(
+      const result = await req.db.services.updateOne(
         { _id: id, technicianEmail: req.user.email },
         { $set: update },
       );
@@ -313,7 +324,7 @@ app.delete(
     try {
       const id = idFilter(req.params.id);
       if (!id) return res.status(404).json({ message: "Not found" });
-      const result = await services.deleteOne({
+      const result = await req.db.services.deleteOne({
         _id: id,
         technicianEmail: req.user.email,
       });
@@ -337,7 +348,7 @@ app.post("/api/bookings", verifyToken, verifyCustomer, async (req, res) => {
     } = req.body;
     const id = idFilter(serviceId);
     if (!id) return res.status(400).json({ message: "Invalid service" });
-    const service = await services.findOne({
+    const service = await req.db.services.findOne({
       _id: id,
       approvalStatus: "approved",
       isAvailable: true,
@@ -359,7 +370,7 @@ app.post("/api/bookings", verifyToken, verifyCustomer, async (req, res) => {
         message: validationError,
       });
     const serviceDate = new Date(preferredDate);
-    const active = await bookings.findOne({
+    const active = await req.db.bookings.findOne({
       serviceId: id.toString(),
       customerEmail: req.user.email,
       status: { $in: ["requested", "accepted", "in-progress"] },
@@ -388,7 +399,7 @@ app.post("/api/bookings", verifyToken, verifyCustomer, async (req, res) => {
       statusHistory: [{ status: "requested", changedAt: new Date() }],
       createdAt: new Date(),
     };
-    const result = await bookings.insertOne(booking);
+    const result = await req.db.bookings.insertOne(booking);
     res.status(201).json({ ...booking, _id: result.insertedId });
   } catch (error) {
     safeError(res, error);
@@ -397,7 +408,7 @@ app.post("/api/bookings", verifyToken, verifyCustomer, async (req, res) => {
 app.get("/api/bookings/my", verifyToken, verifyCustomer, async (req, res) => {
   try {
     res.json(
-      await bookings
+      await req.db.bookings
         .find({ customerEmail: req.user.email })
         .sort({ createdAt: -1 })
         .toArray(),
@@ -414,7 +425,7 @@ app.patch(
     try {
       const id = idFilter(req.params.id);
       if (!id) return res.status(404).json({ message: "Not found" });
-      const result = await bookings.updateOne(
+      const result = await req.db.bookings.updateOne(
         { _id: id, customerEmail: req.user.email, status: "requested" },
         {
           $set: { status: "cancelled" },
@@ -441,7 +452,7 @@ app.get(
   async (req, res) => {
     try {
       res.json(
-        await bookings
+        await req.db.bookings
           .find({ technicianEmail: req.user.email })
           .sort({ createdAt: -1 })
           .toArray(),
@@ -460,7 +471,7 @@ app.patch(
       const id = idFilter(req.params.id);
       if (!id) return res.status(404).json({ message: "Not found" });
       const { status, finalAmount } = req.body;
-      const current = await bookings.findOne({
+      const current = await req.db.bookings.findOne({
         _id: id,
         technicianEmail: req.user.email,
       });
@@ -476,7 +487,7 @@ app.patch(
           .json({ message: "Final amount must be greater than zero" });
       const fields = { status };
       if (status === "completed") fields.finalAmount = Number(finalAmount);
-      const result = await bookings.updateOne(
+      const result = await req.db.bookings.updateOne(
         {
           _id: id,
           technicianEmail: req.user.email,
@@ -507,7 +518,7 @@ app.post(
         return res.status(503).json({ message: "Stripe is not configured" });
       const id = idFilter(req.body.bookingId);
       if (!id) return res.status(400).json({ message: "Invalid booking" });
-      const booking = await bookings.findOne({
+      const booking = await req.db.bookings.findOne({
         _id: id,
         customerEmail: req.user.email,
       });
@@ -564,7 +575,9 @@ app.post(
         return res
           .status(403)
           .json({ message: "Payment could not be verified" });
-      const payment = await recordPayment(session);
+      // Authenticated as the customer, but the payment record is written
+      // through the system identity so payments stay append-only for app roles.
+      const payment = await getRecordPayment()(session);
       if (!payment)
         return res
           .status(403)
@@ -583,7 +596,7 @@ app.post(
 app.get("/api/payments/my", verifyToken, verifyCustomer, async (req, res) => {
   try {
     res.json(
-      await payments
+      await req.db.payments
         .find({ customerEmail: req.user.email })
         .sort({ paidAt: -1 })
         .toArray(),
@@ -597,7 +610,7 @@ app.patch("/api/users/profile", verifyToken, async (req, res) => {
   try {
     const { fields, error } = validateProfileUpdate(req.body);
     if (error) return res.status(400).json({ message: error });
-    await users.updateOne({ email: req.user.email }, { $set: fields });
+    await req.db.users.updateOne({ email: req.user.email }, { $set: fields });
     res.json({ success: true });
   } catch (error) {
     safeError(res, error);
@@ -606,7 +619,7 @@ app.patch("/api/users/profile", verifyToken, async (req, res) => {
 app.get("/api/admin/users", verifyToken, verifyAdmin, async (_req, res) => {
   try {
     res.json(
-      await users
+      await req.db.users
         .find(
           {},
           {
@@ -636,11 +649,11 @@ app.patch(
       const id = idFilter(req.params.id);
       if (!id || !["customer", "technician", "admin"].includes(req.body.role))
         return res.status(400).json({ message: "Invalid role" });
-      if (req.user.email === (await users.findOne({ _id: id }))?.email)
+      if (req.user.email === (await req.db.users.findOne({ _id: id }))?.email)
         return res
           .status(400)
           .json({ message: "You cannot change your own role" });
-      const result = await users.updateOne(
+      const result = await req.db.users.updateOne(
         { _id: id },
         { $set: { role: req.body.role } },
       );
@@ -660,7 +673,8 @@ app.patch(
       const approvalStatus = req.body.approvalStatus;
       if (!id || !["approved", "rejected"].includes(approvalStatus))
         return res.status(400).json({ message: "Invalid approval status" });
-      const result = await services.updateOne(
+      // Admins may approve or reject a service from any status.
+      const result = await req.db.services.updateOne(
         { _id: id },
         { $set: { approvalStatus, reviewedAt: new Date() } },
       );
@@ -672,25 +686,79 @@ app.patch(
 );
 app.get("/api/admin/services", verifyToken, verifyAdmin, async (_req, res) => {
   try {
-    res.json(await services.find({}).sort({ createdAt: -1 }).toArray());
+    res.json(await req.db.services.find({}).sort({ createdAt: -1 }).toArray());
   } catch (error) {
     safeError(res, error);
   }
 });
 app.get("/api/admin/bookings", verifyToken, verifyAdmin, async (_req, res) => {
   try {
-    res.json(await bookings.find({}).sort({ createdAt: -1 }).toArray());
+    res.json(await req.db.bookings.find({}).sort({ createdAt: -1 }).toArray());
   } catch (error) {
     safeError(res, error);
   }
 });
 app.get("/api/admin/payments", verifyToken, verifyAdmin, async (_req, res) => {
   try {
-    res.json(await payments.find({}).sort({ paidAt: -1 }).toArray());
+    res.json(await req.db.payments.find({}).sort({ paidAt: -1 }).toArray());
   } catch (error) {
     safeError(res, error);
   }
 });
+
+// Public platform stats. Counts only, no personal data. Runs through the
+// `system` DB identity (services find + bookings find).
+app.get("/api/stats", async (req, res) => {
+  try {
+    res.set("Cache-Control", "public, max-age=300");
+    const db = getDb("system");
+    const [approvedServices, completedJobs, technicians] = await Promise.all([
+      db
+        .collection("services")
+        .countDocuments({ approvalStatus: "approved", isAvailable: true }),
+      db.collection("bookings").countDocuments({ status: "completed" }),
+      db.collection("services").distinct("technicianEmail", {
+        approvalStatus: "approved",
+        isAvailable: true,
+      }),
+    ]);
+    res.json({
+      technicians: technicians.length,
+      approvedServices,
+      completedJobs,
+    });
+  } catch (error) {
+    safeError(res, error);
+  }
+});
+
+// Stripe needs the raw body to validate webhook signatures.
+// Recorded through the `system` identity.
+app.post(
+  "/api/payments/webhook",
+  express.raw({ type: "application/json" }),
+  async (req, res) => {
+    if (!stripe || !process.env.STRIPE_WEBHOOK_SECRET)
+      return res.status(503).send("Stripe webhook is not configured");
+    let event;
+    try {
+      event = stripe.webhooks.constructEvent(
+        req.body,
+        req.headers["stripe-signature"],
+        process.env.STRIPE_WEBHOOK_SECRET,
+      );
+    } catch (error) {
+      return res.status(400).send(`Webhook Error: ${error.message}`);
+    }
+    try {
+      await getRecordPayment()(event.data.object);
+      res.json({ received: true });
+    } catch (error) {
+      console.error(error);
+      res.status(500).json({ message: "Could not record payment" });
+    }
+  },
+);
 
 if (process.env.VERCEL !== "1")
   app.listen(port, () => console.log(`FixMate API listening on ${port}`));
