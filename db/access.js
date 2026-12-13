@@ -46,6 +46,8 @@ function wrapCollection(collection, identity, collectionName) {
   });
 }
 
+export { wrapCollection };
+
 export function getCollections(identity) {
   const db = getDb(identity);
   return {

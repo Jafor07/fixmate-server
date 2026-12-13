@@ -21,8 +21,9 @@ const IDENTITY_ENVS = {
   seed: 'MONGODB_URI_SEED',
 };
 
-const LEGACY_URI =
-  process.env.MONGODB_URI || 'mongodb://127.0.0.1:27017';
+function legacyUri() {
+  return process.env.MONGODB_URI || 'mongodb://127.0.0.1:27017';
+}
 
 const CLIENT_OPTIONS = { maxPoolSize: 3, minPoolSize: 0 };
 
@@ -82,13 +83,19 @@ export function validateRbacConfig() {
 }
 
 function clientUri(identity) {
-  if (!isRbacOn()) return LEGACY_URI;
+  return resolveClientUri(identity);
+}
+
+// Pure URI resolution for an identity, depending only on process.env at call
+// time. Exported so configuration can be tested without creating clients.
+export function resolveClientUri(identity) {
+  if (!isRbacOn()) return legacyUri();
   const uri = uriFor(identity);
   if (!uri) {
     if (isStrict()) {
       throw new Error(`Missing MONGODB_URI_${identity.toUpperCase()}`);
     }
-    return LEGACY_URI;
+    return legacyUri();
   }
   return uri;
 }
@@ -96,7 +103,7 @@ function clientUri(identity) {
 export function getClient(identity) {
   if (!isRbacOn()) {
     if (!legacyClient) {
-      legacyClient = new MongoClient(LEGACY_URI, CLIENT_OPTIONS);
+      legacyClient = new MongoClient(legacyUri(), CLIENT_OPTIONS);
     }
     return legacyClient;
   }

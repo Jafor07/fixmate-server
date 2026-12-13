@@ -3,7 +3,7 @@
 Express API for FixMate, a repair-service booking platform for smart devices and home appliances. Customers request repairs, technicians manage services and job status, admins review listings, and customers pay through Stripe Checkout after a job is completed.
 
 **Live API:** https://fixmate-server-sandy.vercel.app
-**Verification:** Checked on 2026-11-29; `/api/health` returned HTTP 200 with `{"name":"FixMate API","status":"ok"}`.
+**Verification:** Last verified: TODO; `/api/health` returned HTTP 200 with `{"name":"FixMate API","status":"ok"}`.
 
 ## Stack and packages
 
@@ -52,6 +52,10 @@ The server uses only four application data collections: BetterAuth `user`, and F
 | `STRIPE_SECRET_KEY` | Stripe test or live secret key |
 | `STRIPE_WEBHOOK_SECRET` | Signing secret for the configured Stripe webhook endpoint |
 | `IMGBB_API_KEY` | ImgBB image-upload key |
+| `MONGODB_URI_PUBLIC`, `_CUSTOMER`, `_TECHNICIAN`, `_ADMIN`, `_SYSTEM` | Per-identity MongoDB URIs used when `DB_RBAC=on`; each scoped to its role's collections/actions in `db/rbac-policy.js` |
+| `MONGODB_URI_SEED` | URI used by seed/bootstrap scripts (falls back to `MONGODB_URI`) |
+| `DB_RBAC` | `on` to enforce per-identity DB access; `off` (default) shares `MONGODB_URI` across all identities |
+| `DB_RBAC_STRICT` | `true` to fail startup when any `DB_RBAC=on` identity URI is missing; otherwise warns and falls back to `MONGODB_URI` |
 | `FRONTEND_URL` | Client origin used by the seed script to create BetterAuth users |
 | `SEED_ADMIN_EMAIL`, `SEED_ADMIN_PASSWORD` | Seed admin account values |
 | `SEED_TECH_ONE_EMAIL`, `SEED_TECH_ONE_PASSWORD` | First seed technician values |
@@ -103,6 +107,9 @@ npm run dev
 npm start
 npm test
 npm run seed
+npm run rbac:generate   # writes infra/mongodb/* from db/rbac-policy.js (set MONGODB_URI_* first)
+npm run db:bootstrap    # idempotently creates collections and indexes
+npm run rbac:verify     # checks POLICY against the expected matrix
 ```
 
 Tests cover token roles, service validation and approval resets, booking validation and transitions, payment eligibility and idempotent payment recording, and profile validation. MongoDB, Stripe, and ImgBB integration still require configured services and credentials.

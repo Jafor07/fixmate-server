@@ -7,7 +7,10 @@
     "start": "node index.js",
     "dev": "node --watch index.js",
     "test": "node --test",
-    "seed": "node scripts/seed.js"
+    "seed": "node scripts/seed.js",
+    "rbac:generate": "node scripts/rbac/generate.js",
+    "db:bootstrap": "node scripts/db-bootstrap.js",
+    "rbac:verify": "node scripts/verify-rbac.js"
   },
   "keywords": [],
   "author": "",
