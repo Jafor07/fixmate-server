@@ -16,7 +16,8 @@ import {
   verifyTechnician,
   verifyAdmin,
 } from "./middleware/auth.js";
-import { validateRbacConfig, getDb, getCollections } from "./db/connections.js";
+import { validateRbacConfig, getDb } from "./db/connections.js";
+import { getCollections } from "./db/access.js";
 
 validateRbacConfig();
 
