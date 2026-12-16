@@ -2,7 +2,7 @@
 
 Express API for FixMate, a repair-service booking platform for smart devices and home appliances. Customers request repairs, technicians manage services and job status, admins review listings, and customers pay through Stripe Checkout after a job is completed.
 
-**Live API:** https://fixmate-server-sandy.vercel.app
+**Live API:** https://fixmate-server-kappa.vercel.app/
 **Verification:** Last verified: TODO; `/api/health` returned HTTP 200 with `{"name":"FixMate API","status":"ok"}`.
 
 ## Stack and packages
