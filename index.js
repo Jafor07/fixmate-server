@@ -42,6 +42,40 @@ app.use(
   }),
 );
 
+// Stripe needs the raw body to validate webhook signatures, so this route is
+// registered BEFORE express.json(). Recorded through the `system` identity.
+app.post(
+  "/api/payments/webhook",
+  express.raw({ type: "application/json" }),
+  async (req, res) => {
+    if (!stripe || !process.env.STRIPE_WEBHOOK_SECRET)
+      return res.status(503).send("Stripe webhook is not configured");
+    let event;
+    try {
+      event = stripe.webhooks.constructEvent(
+        req.body,
+        req.headers["stripe-signature"],
+        process.env.STRIPE_WEBHOOK_SECRET,
+      );
+    } catch (error) {
+      return res.status(400).send(`Webhook Error: ${error.message}`);
+    }
+    if (
+      event.type !== "checkout.session.completed" &&
+      event.type !== "checkout.session.async_payment_succeeded"
+    )
+      return res.json({ received: true, ignored: event.type });
+    try {
+      await ensureSystemIndexes();
+      await getRecordPayment()(event.data.object);
+      res.json({ received: true });
+    } catch (error) {
+      console.error(error);
+      res.status(500).json({ message: "Could not record payment" });
+    }
+  },
+);
+
 app.use(express.json({ limit: "10mb" }));
 const idFilter = (id) => (ObjectId.isValid(id) ? new ObjectId(id) : null);
 const safeError = (res, error) => {
@@ -617,7 +651,7 @@ app.patch("/api/users/profile", verifyToken, async (req, res) => {
     safeError(res, error);
   }
 });
-app.get("/api/admin/users", verifyToken, verifyAdmin, async (_req, res) => {
+app.get("/api/admin/users", verifyToken, verifyAdmin, async (req, res) => {
   try {
     res.json(
       await req.db.users
@@ -685,21 +719,21 @@ app.patch(
     }
   },
 );
-app.get("/api/admin/services", verifyToken, verifyAdmin, async (_req, res) => {
+app.get("/api/admin/services", verifyToken, verifyAdmin, async (req, res) => {
   try {
     res.json(await req.db.services.find({}).sort({ createdAt: -1 }).toArray());
   } catch (error) {
     safeError(res, error);
   }
 });
-app.get("/api/admin/bookings", verifyToken, verifyAdmin, async (_req, res) => {
+app.get("/api/admin/bookings", verifyToken, verifyAdmin, async (req, res) => {
   try {
     res.json(await req.db.bookings.find({}).sort({ createdAt: -1 }).toArray());
   } catch (error) {
     safeError(res, error);
   }
 });
-app.get("/api/admin/payments", verifyToken, verifyAdmin, async (_req, res) => {
+app.get("/api/admin/payments", verifyToken, verifyAdmin, async (req, res) => {
   try {
     res.json(await req.db.payments.find({}).sort({ paidAt: -1 }).toArray());
   } catch (error) {
@@ -732,34 +766,6 @@ app.get("/api/stats", async (req, res) => {
     safeError(res, error);
   }
 });
-
-// Stripe needs the raw body to validate webhook signatures.
-// Recorded through the `system` identity.
-app.post(
-  "/api/payments/webhook",
-  express.raw({ type: "application/json" }),
-  async (req, res) => {
-    if (!stripe || !process.env.STRIPE_WEBHOOK_SECRET)
-      return res.status(503).send("Stripe webhook is not configured");
-    let event;
-    try {
-      event = stripe.webhooks.constructEvent(
-        req.body,
-        req.headers["stripe-signature"],
-        process.env.STRIPE_WEBHOOK_SECRET,
-      );
-    } catch (error) {
-      return res.status(400).send(`Webhook Error: ${error.message}`);
-    }
-    try {
-      await getRecordPayment()(event.data.object);
-      res.json({ received: true });
-    } catch (error) {
-      console.error(error);
-      res.status(500).json({ message: "Could not record payment" });
-    }
-  },
-);
 
 if (process.env.VERCEL !== "1")
   app.listen(port, () => console.log(`FixMate API listening on ${port}`));
