@@ -2,8 +2,9 @@
 
 Express API for FixMate, a repair-service booking platform for smart devices and home appliances. Customers request repairs, technicians manage services and job status, admins review listings, and customers pay through Stripe Checkout after a job is completed.
 
-**Live API:** https://fixmate-server-kappa.vercel.app/
-**Verification:** Last verified: TODO; `/api/health` returned HTTP 200 with `{"name":"FixMate API","status":"ok"}`.
+**Live API:** https://fixmate-server-kappa.vercel.app
+**Live client:** https://fixmate-client-eta-gold.vercel.app
+**Health check:** `GET /api/health` returns HTTP 200 with `{"name":"FixMate API","status":"ok"}`.
 
 ## Stack and packages
 
@@ -74,13 +75,16 @@ npm run seed
 
 The idempotent script creates or reuses two technicians, one admin, and one customer; adds 12 approved services spanning all seven categories; and creates connected booking examples for requested, accepted, in-progress, completed/unpaid, completed/paid, rejected, and cancelled. The paid example includes a matching payment document with a unique demo Stripe session ID. Passwords are never printed.
 
-**Test credentials:**
+**Test credentials (demo data only):**
 
-- Admin: `TODO: set SEED_ADMIN_EMAIL and SEED_ADMIN_PASSWORD`
-- Technician: `TODO: set SEED_TECH_ONE_EMAIL and SEED_TECH_ONE_PASSWORD`
-- Customer: `TODO: set SEED_CUSTOMER_EMAIL and SEED_CUSTOMER_PASSWORD`
+| Role | Email | Password |
+| --- | --- | --- |
+| Admin | `admin@example.test` | `admin1234` |
+| Technician 1 | `technician.one@example.test` | `tech1234` |
+| Technician 2 | `technician.two@example.test` | `tech4321` |
+| Customer | `customer@example.test` | `customer1234` |
 
-Replace these TODOs with private test account details before distributing the README. Do not commit real passwords.
+Stripe test card: `4242 4242 4242 4242`, any future expiry, any CVC.
 
 ## API overview
 
