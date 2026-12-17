@@ -6,6 +6,16 @@ Express API for FixMate, a repair-service booking platform for smart devices and
 **Live client:** https://fixmate-client-eta-gold.vercel.app
 **Health check:** `GET /api/health` returns HTTP 200 with `{"name":"FixMate API","status":"ok"}`.
 
+## Test credentials
+
+| Role | Email | Password |
+| --- | --- | --- |
+| Technician 1 | `technician.one@example.test` | `Tech1234` |
+| Technician 2 | `technician.two@example.test` | `Tech4321` |
+| Customer | `customer@example.test` | `Customer1234` |
+
+Stripe test card: `4242 4242 4242 4242`, any future expiry, any CVC.
+
 ## Stack and packages
 
 - Node.js 20+ and Express 5 provide the HTTP API and route middleware.
@@ -79,10 +89,9 @@ The idempotent script creates or reuses two technicians, one admin, and one cust
 
 | Role | Email | Password |
 | --- | --- | --- |
-| Admin | `admin@example.test` | `admin1234` |
-| Technician 1 | `technician.one@example.test` | `tech1234` |
-| Technician 2 | `technician.two@example.test` | `tech4321` |
-| Customer | `customer@example.test` | `customer1234` |
+| Technician 1 | `technician.one@example.test` | `Tech1234` |
+| Technician 2 | `technician.two@example.test` | `Tech4321` |
+| Customer | `customer@example.test` | `Customer1234` |
 
 Stripe test card: `4242 4242 4242 4242`, any future expiry, any CVC.
 
